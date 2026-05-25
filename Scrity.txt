@@ -1,0 +1,198 @@
+/**
+ * SISTEMA LUMINA CORE - BACKEND GOOGLE SHEETS
+ * VERSÃO 12.5 - Integração Completa (Ativos, Empréstimos, Salas, Agendamentos, Estoque, Mov. Estoque)
+ */
+
+function doGet(e) {
+  try {
+    return ContentService.createTextOutput(JSON.stringify(lerDados())).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ error: err.toString() })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return ContentService.createTextOutput(JSON.stringify({status: "erro", msg: "Payload vazio."})).setMimeType(ContentService.MimeType.JSON);
+    }
+    const req = JSON.parse(e.postData.contents);
+    
+    if (req.type === 'SYNC_ALL' && req.db) {
+      salvarDados(req.db);
+      
+      // Motor de E-mails: Dispara notificações pendentes (Agendamentos e Status)
+      if (req.emailsPendentes && req.emailsPendentes.length > 0) {
+        req.emailsPendentes.forEach(emailData => {
+          try {
+            MailApp.sendEmail({
+              to: emailData.para,
+              subject: emailData.assunto,
+              htmlBody: emailData.corpo
+            });
+          } catch (mailErr) { 
+            console.error("Erro ao enviar email:", mailErr); 
+          }
+        });
+      }
+      return ContentService.createTextOutput(JSON.stringify({status: "sucesso"})).setMimeType(ContentService.MimeType.JSON);
+    }
+    return ContentService.createTextOutput(JSON.stringify({status: "erro", msg: "Comando não reconhecido"})).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({status: "erro", msg: err.toString()})).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+function lerDados() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const result = { ativos: [], emprestimos: [], salas: [], agendamentos: [], estoque: [], mov_estoque: [] };
+
+  // 1. LER ATIVOS BASE
+  const sAtivos = ss.getSheetByName("Ativos");
+  if (sAtivos && sAtivos.getLastRow() > 1) {
+    const dados = sAtivos.getDataRange().getDisplayValues();
+    dados.shift(); 
+    result.ativos = dados.map(row => ({
+      id: row[0] || "", patrimonio: row[1] || "", categoria: row[2] || "", descricao: row[3] || "", 
+      sala: row[4] || "", status: row[5] || "", timestamp: row[6] || "", observacao: row[7] || "", 
+      motivo_inativo: row[8] || "", mac: row[9] || ""
+    })).filter(item => item.id !== "");
+  }
+
+  // 2. LER EMPRÉSTIMOS DE ATIVOS
+  const sEmp = ss.getSheetByName("Emprestimos");
+  if (sEmp && sEmp.getLastRow() > 1) {
+    const dados = sEmp.getDataRange().getDisplayValues();
+    dados.shift();
+    result.emprestimos = dados.map(row => ({
+      id: row[0] || "", patrimonio: row[1] || "", equipamento: row[2] || "", responsavel: row[3] || "", 
+      data_saida: row[4] || "", data_retorno: row[5] || "", status: row[6] || "", timestamp: row[7] || ""
+    })).filter(item => item.id !== "");
+  }
+
+  // 3. LER AMBIENTES / SALAS
+  const sSalas = ss.getSheetByName("Salas");
+  if (sSalas && sSalas.getLastRow() > 1) {
+    const dados = sSalas.getDataRange().getDisplayValues();
+    dados.shift();
+    result.salas = dados.map(row => ({ 
+      id: row[0] || "", nome: row[1] || "", bloco: row[2] || "", created_at: row[3] || "" 
+    })).filter(item => item.id !== "");
+  }
+
+  // 4. LER AGENDAMENTOS E RESERVAS
+  const sAgend = ss.getSheetByName("Agendamentos");
+  if (sAgend && sAgend.getLastRow() > 1) {
+    const dados = sAgend.getDataRange().getDisplayValues();
+    dados.shift();
+    result.agendamentos = dados.map(row => ({
+      id: row[0] || "", tipo: row[1] || "", ativos_patrimonios: row[2] || "", responsavel: row[3] || "", 
+      email: row[4] || "", data_inicio: row[5] || "", hora_inicio: row[6] || "", data_fim: row[7] || "", 
+      hora_fim: row[8] || "", status: row[9] || ""
+    })).filter(item => item.id !== "");
+  }
+
+  // 5. LER ESTOQUE (Insumos e Periféricos)
+  const sEstoque = ss.getSheetByName("Estoque");
+  if (sEstoque && sEstoque.getLastRow() > 1) {
+    const dados = sEstoque.getDataRange().getDisplayValues();
+    dados.shift();
+    result.estoque = dados.map(row => ({
+      id: row[0] || "", nome: row[1] || "", categoria: row[2] || "", 
+      qtd_total: parseInt(row[3]) || 0, local: row[4] || ""
+    })).filter(item => item.id !== "");
+  }
+
+  // 6. LER MOVIMENTAÇÕES DE ESTOQUE (Saídas e Substituições)
+  const sMovEstoque = ss.getSheetByName("MovimentacoesEstoque");
+  if (sMovEstoque && sMovEstoque.getLastRow() > 1) {
+    const dados = sMovEstoque.getDataRange().getDisplayValues();
+    dados.shift();
+    result.mov_estoque = dados.map(row => ({
+      id: row[0] || "", item_id: row[1] || "", qtd: parseInt(row[2]) || 1, responsavel: row[3] || "", 
+      data_saida: row[4] || "", data_retorno: row[5] || "", status: row[6] || ""
+    })).filter(item => item.id !== "");
+  }
+
+  return result;
+}
+
+function salvarDados(db) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // 1. SALVAR ATIVOS
+  const cabAtivos = ["ID", "Patrimônio", "Categoria", "Descrição", "Sala", "Estado", "Data Registro", "Observação", "Motivo Inativo", "Endereço MAC"];
+  const sAtivos = getOrCreateSheet(ss, "Ativos", cabAtivos);
+  if (sAtivos.getLastRow() > 1) sAtivos.getRange(2, 1, sAtivos.getLastRow() - 1, sAtivos.getLastColumn()).clearContent();
+  if (db.ativos && db.ativos.length > 0) {
+    const rows = db.ativos.map(a => [a.id || "", a.patrimonio || "", a.categoria || "", a.descricao || "", a.sala || "", a.status || "", a.timestamp || "", a.observacao || "", a.motivo_inativo || "", a.mac || ""]);
+    sAtivos.getRange(2, 1, rows.length, cabAtivos.length).setValues(rows);
+  }
+
+  // 2. SALVAR EMPRÉSTIMOS DE ATIVOS
+  const cabEmp = ["ID", "Patrimônio", "Equipamento", "Responsável", "Data Saída", "Previsão Retorno", "Estado", "Data Registro"];
+  const sEmp = getOrCreateSheet(ss, "Emprestimos", cabEmp);
+  if (sEmp.getLastRow() > 1) sEmp.getRange(2, 1, sEmp.getLastRow() - 1, sEmp.getLastColumn()).clearContent();
+  if (db.emprestimos && db.emprestimos.length > 0) {
+    const rows = db.emprestimos.map(e => [e.id || "", e.patrimonio || "", e.equipamento || "", e.responsavel || "", e.data_saida || "", e.data_retorno || "", e.status || "", e.timestamp || ""]);
+    sEmp.getRange(2, 1, rows.length, cabEmp.length).setValues(rows);
+  }
+
+  // 3. SALVAR SALAS / AMBIENTES
+  const cabSalas = ["ID", "Nome da Sala", "Bloco", "Data Registro"];
+  const sSalas = getOrCreateSheet(ss, "Salas", cabSalas);
+  if (sSalas.getLastRow() > 1) sSalas.getRange(2, 1, sSalas.getLastRow() - 1, sSalas.getLastColumn()).clearContent();
+  if (db.salas && db.salas.length > 0) {
+    const rows = db.salas.map(s => [s.id || "", s.nome || "", s.bloco || "", s.created_at || ""]);
+    sSalas.getRange(2, 1, rows.length, cabSalas.length).setValues(rows);
+  }
+
+  // 4. SALVAR AGENDAMENTOS E RESERVAS
+  const cabAgend = ["ID", "Tipo", "Patrimônios Envolvidos", "Responsável", "E-mail Contato", "Data Início", "Hora Início", "Data Fim", "Hora Fim", "Status"];
+  const sAgend = getOrCreateSheet(ss, "Agendamentos", cabAgend);
+  if (sAgend.getLastRow() > 1) sAgend.getRange(2, 1, sAgend.getLastRow() - 1, sAgend.getLastColumn()).clearContent();
+  if (db.agendamentos && db.agendamentos.length > 0) {
+    const rows = db.agendamentos.map(ag => [ag.id || "", ag.tipo || "", ag.ativos_patrimonios || "", ag.responsavel || "", ag.email || "", ag.data_inicio || "", ag.hora_inicio || "", ag.data_fim || "", ag.hora_fim || "", ag.status || ""]);
+    sAgend.getRange(2, 1, rows.length, cabAgend.length).setValues(rows);
+  }
+
+  // 5. SALVAR ESTOQUE (Insumos)
+  const cabEstoque = ["ID", "Nome / Modelo", "Categoria", "Quantidade Total", "Local de Armazenamento"];
+  const sEstoque = getOrCreateSheet(ss, "Estoque", cabEstoque);
+  if (sEstoque.getLastRow() > 1) sEstoque.getRange(2, 1, sEstoque.getLastRow() - 1, sEstoque.getLastColumn()).clearContent();
+  if (db.estoque && db.estoque.length > 0) {
+    const rows = db.estoque.map(i => [i.id || "", i.nome || "", i.categoria || "", i.qtd_total || 0, i.local || ""]);
+    sEstoque.getRange(2, 1, rows.length, cabEstoque.length).setValues(rows);
+  }
+
+  // 6. SALVAR MOVIMENTAÇÕES DE ESTOQUE
+  const cabMovEstoque = ["ID", "ID Insumo", "Quantidade Retirada", "Responsável / Destino", "Data Saída", "Previsão Retorno", "Status"];
+  const sMovEstoque = getOrCreateSheet(ss, "MovimentacoesEstoque", cabMovEstoque);
+  if (sMovEstoque.getLastRow() > 1) sMovEstoque.getRange(2, 1, sMovEstoque.getLastRow() - 1, sMovEstoque.getLastColumn()).clearContent();
+  if (db.mov_estoque && db.mov_estoque.length > 0) {
+    const rows = db.mov_estoque.map(m => [m.id || "", m.item_id || "", m.qtd || 1, m.responsavel || "", m.data_saida || "", m.data_retorno || "", m.status || ""]);
+    sMovEstoque.getRange(2, 1, rows.length, cabMovEstoque.length).setValues(rows);
+  }
+}
+
+// Utilitário para criar abas (planilhas) que não existam e formatar o cabeçalho
+function getOrCreateSheet(ss, name, headers) {
+  let sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    sheet.appendRow(headers);
+    // Formata o cabeçalho com fundo cinza claro e texto em negrito
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight("bold").setBackground("#f1f5f9");
+    // Congela a primeira linha para facilitar a rolagem
+    sheet.setFrozenRows(1);
+  } else {
+    // Se a aba já existir mas tiver menos colunas que o esperado, adiciona as novas
+    const existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn() || 1).getValues()[0];
+    if (existingHeaders.length < headers.length) {
+      for (let i = existingHeaders.length; i < headers.length; i++) {
+        sheet.getRange(1, i + 1).setValue(headers[i]).setFontWeight("bold").setBackground("#f1f5f9");
+      }
+    }
+  }
+  return sheet;
+}
